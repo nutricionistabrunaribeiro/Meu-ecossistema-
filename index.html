@@ -3,7 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>Meu Ecossistema — Bruna Ribeiro · v92</title>
+<title>Meu Ecossistema — Bruna Ribeiro · v99</title>
 <script>
   (()=>{if(typeof document==='undefined'||!document.documentElement)return;document.documentElement.dataset=document.documentElement.dataset||{};try{const escolha=localStorage.getItem('me-tema-interface')||'automatico',consulta=window.matchMedia?window.matchMedia('(prefers-color-scheme: dark)'):{matches:false},escuro=escolha==='escuro'||(escolha==='automatico'&&consulta.matches);document.documentElement.dataset.temaInterface=escuro?'escuro':'claro';document.documentElement.dataset.preferenciaTema=escolha;}catch(e){document.documentElement.dataset.temaInterface='claro';}})();
 </script>
@@ -9550,6 +9550,7 @@ async function entrarNoApp(){
   try{
     // O perfil, o tema e os clientes são bases utilizadas por outros módulos.
     await carregarPerfilSupabase();
+    await v92SincronizarContadores();
     await sincronizarSono();
     await carregarTemaMarcaSupabase();
     if(!entradaHoras)await carregarClientesSupabase();
@@ -9618,6 +9619,7 @@ function restaurarTelaAtualSessao(){
 async function sairDaConta(){
   if(Object.keys(lerRascunhos()).length){alert('Existem respostas aguardando sincronização neste aparelho. Sincronize antes de sair da conta.');return;}
   rascunhoUsuario=null;
+  if(V92_SYNC_CHANNEL){await supa.removeChannel(V92_SYNC_CHANNEL);V92_SYNC_CHANNEL=null;}V92_SYNC_USER=null;clearTimeout(V92_SYNC_TIMER);
   clearTimeout(W47_TIMER);W47_CONEXOES=[];W47_USER=null;W47_LOADED=false;W47_TOKEN_TEMP='';W47_TOKEN_ID='';
   V46_ITENS=[];V46_USUARIO=null;V46_STATUS='Entre na sua conta para acessar os registros.';HABITOS=[];V46_HABITOS_OK=false;
   await supa.auth.signOut();
@@ -10175,8 +10177,71 @@ iniciarApp();
 MODULOS.presenca[0].grupo='Presença';
 let V92_COMPETENCIA=new Date().toISOString().slice(0,7),V92_ABA='resumo';
 const V92_CATS=['Moradia','Alimentação','Transporte','Saúde','Educação','Contas','Lazer','Trabalho','Recebimentos','Outros'];
+/* V99 — Contadores sincronizados entre celular e computador via Supabase. */
+let V92_SYNC_USER=null,V92_SYNC_CHANNEL=null,V92_SYNC_TIMER=null,V92_SYNC_BUSY=false,V92_SYNC_APLICANDO=false;
 function v92Read(k){try{return JSON.parse(localStorage.getItem('me_v92_'+k)||'[]')}catch(e){return []}}
-function v92Write(k,v){localStorage.setItem('me_v92_'+k,JSON.stringify(v))}
+function v92Write(k,v){
+  localStorage.setItem('me_v92_'+k,JSON.stringify(v));
+  if(k==='contadores'&&!V92_SYNC_APLICANDO)v92AgendarSyncContadores();
+}
+function v92MesclarContadores(remotos,locais){
+  const mapa=new Map();
+  [...(Array.isArray(remotos)?remotos:[]),...(Array.isArray(locais)?locais:[])].forEach(x=>{if(x&&x.id!==undefined)mapa.set(String(x.id),x)});
+  return [...mapa.values()].sort((a,b)=>String(a.data||'').localeCompare(String(b.data||'')));
+}
+function v92AgendarSyncContadores(){
+  clearTimeout(V92_SYNC_TIMER);
+  V92_SYNC_TIMER=setTimeout(()=>v92EnviarContadores(),650);
+}
+async function v92EnviarContadores(){
+  if(V92_SYNC_BUSY||!navigator.onLine)return;
+  const {data:{user},error:authError}=await supa.auth.getUser();
+  if(authError||!user)return;
+  V92_SYNC_BUSY=true;
+  try{
+    const {error}=await supa.from('ecossistema_contadores').upsert({user_id:user.id,contadores:v92Read('contadores'),atualizado_em:new Date().toISOString()},{onConflict:'user_id'});
+    if(error)throw error;
+    V92_SYNC_USER=user.id;
+  }catch(e){console.warn('Sincronização dos contadores:',e.message||e);}
+  finally{V92_SYNC_BUSY=false;}
+}
+async function v92SincronizarContadores(){
+  if(!navigator.onLine)return;
+  const {data:{user},error:authError}=await supa.auth.getUser();
+  if(authError||!user)return;
+  try{
+    const {data,error}=await supa.from('ecossistema_contadores').select('contadores,atualizado_em').eq('user_id',user.id).maybeSingle();
+    if(error)throw error;
+    const locais=v92Read('contadores');
+    if(data){
+      const combinados=v92MesclarContadores(data.contadores,locais);
+      V92_SYNC_APLICANDO=true;
+      localStorage.setItem('me_v92_contadores',JSON.stringify(combinados));
+      V92_SYNC_APLICANDO=false;
+      if(JSON.stringify(combinados)!==JSON.stringify(data.contadores||[]))await v92EnviarContadores();
+    }else{
+      const {error:erroInicial}=await supa.from('ecossistema_contadores').upsert({user_id:user.id,contadores:locais,atualizado_em:new Date().toISOString()},{onConflict:'user_id'});if(erroInicial)throw erroInicial;
+    }
+    V92_SYNC_USER=user.id;
+    if(V92_SYNC_CHANNEL)await supa.removeChannel(V92_SYNC_CHANNEL);
+    V92_SYNC_CHANNEL=supa.channel('ecossistema-contadores-'+user.id)
+      .on('postgres_changes',{event:'UPDATE',schema:'public',table:'ecossistema_contadores',filter:'user_id=eq.'+user.id},payload=>{
+        const remotos=payload.new?.contadores;
+        if(!Array.isArray(remotos))return;
+        V92_SYNC_APLICANDO=true;
+        localStorage.setItem('me_v92_contadores',JSON.stringify(remotos));
+        V92_SYNC_APLICANDO=false;
+        if(document.getElementById('appRoot')?.classList.contains('ativo'))renderTela();
+      })
+      .on('postgres_changes',{event:'INSERT',schema:'public',table:'ecossistema_contadores',filter:'user_id=eq.'+user.id},payload=>{
+        const remotos=payload.new?.contadores;if(!Array.isArray(remotos))return;
+        V92_SYNC_APLICANDO=true;localStorage.setItem('me_v92_contadores',JSON.stringify(remotos));V92_SYNC_APLICANDO=false;
+        if(document.getElementById('appRoot')?.classList.contains('ativo'))renderTela();
+      }).subscribe();
+  }catch(e){V92_SYNC_APLICANDO=false;console.warn('Não foi possível sincronizar os contadores:',e.message||e);}
+}
+window.addEventListener('online',()=>{if(V92_SYNC_USER)v92SincronizarContadores();});
+window.addEventListener('storage',e=>{if(e.key==='me_v92_contadores'&&V92_SYNC_USER&&document.getElementById('appRoot')?.classList.contains('ativo'))renderTela();});
 function v92Mes(l){return String(l.vencimentoISO||l.dataPagamentoISO||'').slice(0,7)}
 function v92Money(n){return formatarMoeda(Number(n)||0)}
 function v92DataBR(s){if(!s)return 'Sem data';const [a,m,d]=s.split('-');return d+'/'+m+'/'+a}
